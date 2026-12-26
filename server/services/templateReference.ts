@@ -1,10 +1,49 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { matchAnyUri, templateUriCandidates, templateUriFromReference } from './templateUri';
 import type { DbExecutor, DatabaseTransaction } from '../db/client';
 import { Template } from '../db/schema';
 import { TemplateNotFoundError } from './errors';
 
 const RESOURCE_PREFIX = 'resource:';
+
+// Include relationships whose decoded identifier is itself a relationship URI.
+// The deletion guard and usage discovery have separate prefilters.
+export function templateUsageRelationshipPattern(uri: string): string {
+    const identifier = '(?:' + regexLiteral(uri) + '|' + encodedIdentifierPattern(uri) + ')';
+    return '^(?:' + encodedTemplateRelationshipPattern(uri).slice(1, -1)
+        + '|resource:[^#]*#' + identifier + ')$';
+}
+
+// Bind a single value even when a template has many distinct reference spellings.
+export function uriSet(values: readonly string[]) {
+    return sql`(select jsonb_array_elements_text(${JSON.stringify(values)}::jsonb))`;
+}
+
+function preferredTemplate<T extends { uri: string }>(candidates: readonly string[], byUri: ReadonlyMap<string, T>) {
+    for (const uri of candidates) {
+        const match = byUri.get(uri);
+        if (match) return match;
+    }
+    return undefined;
+}
+
+/** Resolve distinct URI bindings together using the point lookup's precedence. */
+export async function findTemplateReferenceIds(db: DbExecutor, references: readonly string[]) {
+    const candidatesByReference = references.map(reference => [reference, templateUriCandidates(reference)] as const);
+    const uris = [...new Set(candidatesByReference.flatMap(([, candidates]) => candidates))];
+    if (uris.length === 0) return new Map<string, number>();
+
+    const rows = await db.select({ id: Template.id, uri: Template.uri }).from(Template)
+        .where(sql`${Template.uri} in ${uriSet(uris)}`);
+    const byUri = new Map(rows.map(row => [row.uri, row]));
+    const result = new Map<string, number>();
+    for (const [reference, candidates] of candidatesByReference) {
+        const match = preferredTemplate(candidates, byUri);
+        if (match) result.set(reference, match.id);
+    }
+    return result;
+}
+
 export function templateReferenceSpellings(uri: string): string[] {
     const candidates = templateUriCandidates(uri);
     if (uri.startsWith(RESOURCE_PREFIX)) {
@@ -68,7 +107,7 @@ export async function findTemplateReference(
     const rows = await (lock ? query.for(lock) : query).limit(candidates.length);
     return rows.length === 1
         ? rows[0]
-        : candidates.map(uri => rows.find(row => row.uri === uri)).find(Boolean) ?? rows[0];
+        : preferredTemplate(candidates, new Map(rows.map(row => [row.uri, row]))) ?? rows[0];
 }
 
 export async function lockTemplateReference(

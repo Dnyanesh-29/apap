@@ -11,7 +11,8 @@ import request from 'supertest';
 import * as schema from '../db/schema';
 import type { Database, DatabaseTransaction } from '../db/client';
 import { globalErrorHandler } from '../middleware/errorHandler';
-import { createLegacyPolicyContext } from '../services/policy';
+import { createLegacyPolicyContext, registerAuthorizationPolicy } from '../services/policy';
+import { ServiceError } from '../services/errors';
 import { deleteTemplate } from '../services/templateService';
 import { HttpTemplateRetriever } from './retrievers/HttpTemplateRetriever';
 import agreementsRouter from './agreements';
@@ -153,7 +154,7 @@ function pauseBeforeCommit(db: Database, rollback = false) {
     }
 
     function agreement(template: string) {
-        return { uri: `apap://${runId}/${nextId++}`, template, agreementStatus: 'DRAFT', data: { amount: 1 } };
+        return { uri: `apap://${runId}/${nextId++}`, template, agreementStatus: 'DRAFT' as const, data: { amount: 1 } };
     }
 
     async function storedAgreement(uri: string) {
@@ -164,6 +165,81 @@ function pauseBeforeCommit(db: Database, rollback = false) {
     async function expectMissingAgreement(uri: string) {
         expect(await observer.db.select().from(Agreement).where(eq(Agreement.uri, uri))).toEqual([]);
     }
+
+    it('lists effective usage before paginating, applies status, and leaves the stored rows unchanged', async () => {
+        const bare = await localTemplate();
+        const target = await localTemplate(relationship + bare.uri);
+        const hash = randomBytes(32).toString('hex');
+        await observer.db.update(Template).set({ hash }).where(eq(Template.id, target.id));
+        const exact = agreement(target.uri);
+        const nested = agreement(relationship + encodeURIComponent(target.uri));
+        const cached = agreement(bare.uri);
+        const fallback = agreement(bare.uri);
+        const shadowed = agreement(target.uri);
+        await observer.db.insert(Agreement).values([
+            exact,
+            { ...nested, agreementStatus: 'COMPLETED' },
+            { ...cached, templateHash: hash },
+            fallback,
+            { ...shadowed, templateHash: randomBytes(32).toString('hex') },
+        ]);
+        const uris = [exact.uri, nested.uri, cached.uri, fallback.uri, shadowed.uri];
+        const storedBefore = await Promise.all(uris.map(storedAgreement));
+        const templatesBefore = await observer.db.select().from(Template)
+            .where(inArray(Template.id, [bare.id, target.id])).orderBy(Template.id);
+
+        const url = '/templates/' + encodeURIComponent(target.uri) + '/agreements';
+        const first = await writer.http.get(url).query({ limit: 2 }).expect(200);
+        expect(first.body).toMatchObject({ total: 3, page: 1, limit: 2, totalPages: 2 });
+        expect(first.body.items.map((item: { uri: string }) => item.uri)).toEqual([exact.uri, nested.uri]);
+        const second = await writer.http.get(url).query({ limit: 2, page: 2 }).expect(200);
+        expect(second.body).toMatchObject({ total: 3, page: 2, totalPages: 2 });
+        expect(second.body.items.map((item: { uri: string }) => item.uri)).toEqual([cached.uri]);
+        const filtered = await writer.http.get(url).query({ agreementStatus: 'COMPLETED' }).expect(200);
+        expect(filtered.body).toMatchObject({ total: 1, items: [{ uri: nested.uri, agreementStatus: 'COMPLETED' }] });
+        const ordinary = await writer.http.get('/agreements/' + encodeURIComponent(nested.uri)).expect(200);
+        expect(filtered.body.items[0]).toEqual(ordinary.body);
+        const other = await writer.http.get('/templates/' + bare.id + '/agreements').expect(200);
+        expect(other.body.items.map((item: { uri: string }) => item.uri)).toEqual([fallback.uri]);
+
+        expect(await Promise.all(uris.map(storedAgreement))).toEqual(storedBefore);
+        expect(await observer.db.select().from(Template)
+            .where(inArray(Template.id, [bare.id, target.id])).orderBy(Template.id)).toEqual(templatesBefore);
+    });
+
+    it('finds legacy mixed escapes and distinguishes missing from unused templates', async () => {
+        const empty = await localTemplate();
+        const url = '/templates/' + empty.id + '/agreements';
+        const response = await writer.http.get(url).expect(200);
+        expect(response.body).toMatchObject({ items: [], total: 0, totalPages: 0 });
+        const missing = await writer.http.get('/templates/' + encodeURIComponent('ap://' + runId + '/missing') + '/agreements').expect(404);
+        expect(missing.body.error.code).toBe('TEMPLATE_NOT_FOUND');
+        await writer.http.get(url).query({ agreementStatus: 'ACTIVE' }).expect(400);
+
+        const template = await localTemplate('ap://' + runId + '/a b/café');
+        const request = agreement(relationship + 'ap://' + runId + '/a%20b%2fcaf%c3%a9');
+        await observer.db.insert(Agreement).values({ ...request, agreementStatus: 'DRAFT' });
+        const usage = await writer.http.get('/templates/' + template.id + '/agreements').expect(200);
+        expect(usage.body).toMatchObject({ total: 1, items: [{ uri: request.uri }] });
+    });
+
+    it.each(['templates:read', 'agreements:list'] as const)('honors a %s policy denial', async action => {
+        const template = await localTemplate();
+        const restore = registerAuthorizationPolicy({
+            authorize(_context, current) {
+                if (current === action) {
+                    throw new ServiceError('INSUFFICIENT_SCOPE', 403, 'Access denied by policy');
+                }
+            },
+        });
+        try {
+            const response = await writer.http.get('/templates/' + template.id + '/agreements').expect(403);
+            expect(response.body.error.code).toBe('INSUFFICIENT_SCOPE');
+            expect(response.body.items).toBeUndefined();
+        } finally {
+            restore();
+        }
+    });
 
     it('blocks HTTP deletion until a URI-based create commits', async () => {
         const template = await localTemplate();

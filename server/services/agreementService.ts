@@ -1,7 +1,10 @@
-import { eq, or, asc, gt, SQL, SQLWrapper, count } from 'drizzle-orm';
+import { eq, or, asc, gt, SQL, SQLWrapper, count, and, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Database, DatabaseTransaction, DbExecutor } from '../db/client';
-import { Agreement, Template } from '../db/schema';
-import { findTemplateReference, lockTemplateReference } from './templateReference';
+import { Agreement, AgreementStatusType, Template } from '../db/schema';
+import {
+    findTemplateReference, findTemplateReferenceIds, lockTemplateReference,
+    templateReferenceSpellings, templateUsageRelationshipPattern, uriSet,
+} from './templateReference';
 import {
     AgreementNotFoundError,
     AgreementConversionError,
@@ -662,15 +665,20 @@ export async function triggerAgreement(
  */
 export async function listAgreementsPaged(
     context: PolicyContext,
-    opts: {
-        whereClause?: SQL;
-        orderClause?: SQLWrapper | null;
-        limit: number;
-        offset: number;
-    },
+    opts: AgreementPageOptions,
 ): Promise<{ items: AgreementRow[]; total: number }> {
     await authorize(context, 'agreements:list', { type: 'agreement-collection' });
-    const { db } = context;
+    return queryAgreementPage(context.db, opts);
+}
+
+type AgreementPageOptions = {
+    whereClause?: SQL;
+    orderClause?: SQLWrapper | null;
+    limit: number;
+    offset: number;
+};
+
+async function queryAgreementPage(db: DbExecutor, opts: AgreementPageOptions) {
     const limit = Math.min(100, Math.max(1, opts.limit));
     const offset = Math.max(0, opts.offset);
 
@@ -689,4 +697,42 @@ export async function listAgreementsPaged(
         .offset(offset);
 
     return { items, total: totalRow };
+}
+
+export async function listAgreementsUsingTemplate(
+    context: PolicyContext,
+    identifier: string | number,
+    templateCondition: SQL,
+    opts: Pick<AgreementPageOptions, 'limit' | 'offset'> & {
+        status?: typeof AgreementStatusType.enumValues[number];
+    },
+) {
+    await authorize(context, 'templates:read', { type: 'template', id: identifier });
+    await authorize(context, 'agreements:list', { type: 'agreement-collection' });
+
+    return context.db.transaction(async db => {
+        const [template] = await db.select({ id: Template.id, uri: Template.uri, hash: Template.hash })
+            .from(Template).where(templateCondition).limit(1);
+        if (!template) throw new TemplateNotFoundError(String(identifier));
+
+        const status = opts.status ? eq(Agreement.agreementStatus, opts.status) : undefined;
+        const unpinned = or(isNull(Agreement.templateHash), eq(Agreement.templateHash, ''));
+        const possibleReference = or(
+            matchAnyUri(Agreement.template, templateReferenceSpellings(template.uri)),
+            sql`${Agreement.template} collate "C" ~ ${templateUsageRelationshipPattern(template.uri)}`,
+        );
+        // Only distinct URI candidates cross into the application. Match
+        // cached hashes directly when querying the count and page.
+        const rows = await db.selectDistinct({ reference: Agreement.template }).from(Agreement)
+            .where(and(status, unpinned, isNotNull(Agreement.template), possibleReference));
+        const candidates = rows.flatMap(({ reference }) => reference === null ? [] : [reference]);
+        const resolved = await findTemplateReferenceIds(db, candidates);
+        const references = candidates.filter(reference => resolved.get(reference) === template.id);
+        const binding = or(
+            template.hash ? eq(Agreement.templateHash, template.hash) : undefined,
+            references.length ? and(unpinned, sql`${Agreement.template} in ${uriSet(references)}`) : undefined,
+        );
+        if (!binding) return { items: [], total: 0 };
+        return queryAgreementPage(db, { ...opts, whereClause: and(status, binding) });
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
 }
