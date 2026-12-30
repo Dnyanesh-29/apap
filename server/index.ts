@@ -15,6 +15,7 @@ dotenv.config({ path: path.join(__dirname, '..', '.env') });
 // load HTTP route handlers
 import templatesRouter from './handlers/templates';
 import agreementsRouter from './handlers/agreements';
+import { createAgreementReplacementRouter } from './handlers/agreementReplacement';
 import sharedModelsRouter from './handlers/sharedmodels';
 import capabilitiesRouter from './handlers/capabilities';
 import mcpRouter, { startSessionCleanup } from './handlers/mcp';
@@ -67,6 +68,7 @@ app.use((req, res, next) => {
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 app.use('/templates', templatesRouter);
+app.use('/agreements', createAgreementReplacementRouter(authAdapter));
 app.use('/agreements', agreementsRouter);
 app.use('/sharedmodels', sharedModelsRouter);
 app.use('/capabilities', capabilitiesRouter);

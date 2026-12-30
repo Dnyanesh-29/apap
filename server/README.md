@@ -829,6 +829,13 @@ Response:
 }
 ```
 
+## Replacing a completed agreement
+
+The reference implementation can link a completed renewal to an existing
+completed agreement and mark the predecessor superseded. See
+[agreement replacement](docs/agreement-replacement.md) for the authenticated
+REST contract and deployment requirements.
+
 ## Converting an agreement to HTML
 
 ```bash
